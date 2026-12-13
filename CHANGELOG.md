@@ -4,6 +4,14 @@ All notable changes to this project. Versions follow
 [Semantic Versioning](https://semver.org/); every release is also published as
 a Docker image `ghcr.io/ariazonaa/todo:X.Y.Z` (plus `:X.Y` and `:X`).
 
+## Unreleased
+
+### Security
+
+- Built with Go 1.26.12, which fixes GO-2026-7049, GO-2026-7051 and
+  GO-2026-7052 in the HTTP code of the standard library (two of them allowed
+  excessive CPU usage).
+
 ## 1.2.2 — 2026-11-18
 
 ### Security

@@ -1,6 +1,6 @@
 module github.com/ariazonaa/todo
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/go-webauthn/webauthn v0.17.4
