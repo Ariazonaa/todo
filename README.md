@@ -234,7 +234,7 @@ environment variables, heavy dependencies.
 For anything bigger than a fix, please open an issue first so we can talk
 about whether it fits. Pull requests should keep `gofmt`, `go vet`, `go test`
 and `npm test` green; texts go into `static/locales/*.json` in both English
-and German.
+and German. If you use AI, see [AI_POLICY.md](AI_POLICY.md).
 
 ## License
 
