@@ -17,6 +17,23 @@ function addDays(dateStr, n) {
   return localDateStr(d);
 }
 
+// nowInZone: a Date whose local fields (getHours() etc.) show the current
+// wall clock in the IANA zone tz. Without tz, or with one this browser
+// doesn't know, it's the browser's own clock.
+function nowInZone(tz, now = new Date()) {
+  if (!tz) return now;
+  try {
+    const p = {};
+    for (const { type, value } of new Intl.DateTimeFormat('en-US', {
+      timeZone: tz, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric',
+      hour: 'numeric', minute: 'numeric', second: 'numeric',
+    }).formatToParts(now)) p[type] = Number(value);
+    return new Date(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+  } catch {
+    return now;
+  }
+}
+
 function nextWeekdayStr(wd, now) {
   const d = new Date(now);
   d.setHours(0, 0, 0, 0);
@@ -113,9 +130,9 @@ function parseNaturalDate(raw, lang = 'de', now = new Date()) {
     rec = 'weekly';
     date = nextWeekdayStr(V.weekdays[m[1].toLowerCase()], now);
     strip(m);
-  } else if ((m = re(V.daily))) { rec = 'daily'; date = todayStr; strip(m); }
-  else if ((m = re(V.weekly))) { rec = 'weekly'; date = todayStr; strip(m); }
-  else if ((m = re(V.monthly))) { rec = 'monthly'; date = todayStr; strip(m); }
+  } else if ((m = re(V.daily))) { rec = 'daily'; strip(m); }
+  else if ((m = re(V.weekly))) { rec = 'weekly'; strip(m); }
+  else if ((m = re(V.monthly))) { rec = 'monthly'; strip(m); }
 
   if (!date) {
     if (V.dayAfter && (m = re(V.dayAfter))) { date = addDays(todayStr, 2); strip(m); }
@@ -164,6 +181,8 @@ function parseNaturalDate(raw, lang = 'de', now = new Date()) {
       }
     }
   }
+  // Recurrence without a date starts today
+  if (rec && !date) date = todayStr;
   title = title.replace(/\s+/g, ' ').trim();
   if (V.trailing) title = title.replace(V.trailing, '').trim();
   return { title, date, time, rec, prio };

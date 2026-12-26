@@ -425,6 +425,8 @@ func (s *server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 	js := newJSONStream(w, time.Now().Add(taskListWriteMax))
 	js.raw(`{"today":`)
 	js.value(now.Format(dateFmt))
+	js.raw(`,"tz":`) // quick add computes its dates in it
+	js.value(now.Location().String())
 	js.raw(`,"lists":`)
 	js.value(lists)
 	js.raw(`,"invites":`)
@@ -1070,8 +1072,8 @@ func (s *server) handleToggleProgress(w http.ResponseWriter, r *http.Request) {
 	s.respondCurrent(w, r, t.ID, http.StatusOK)
 }
 
-// handleReorder sets the manual ordering: the client sends the IDs of a list
-// (section or subtasks) in display order.
+// handleReorder sets the manual ordering: the client sends the IDs it shows
+// (a section, possibly filtered to one list, or subtasks) in display order.
 func (s *server) handleReorder(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 65536)
 	var req struct {
@@ -1090,28 +1092,93 @@ func (s *server) handleReorder(w http.ResponseWriter, r *http.Request) {
 		}
 		seen[id] = true
 	}
-	// Gaps of 10: neighboring lists keep their relative order among each
-	// other. In one transaction, or the list could be left half-reordered on
-	// error.
-	tx, err := s.db.Begin()
-	if err != nil {
-		writeError(w, r, http.StatusInternalServerError, "error.internal")
-		return
-	}
-	defer tx.Rollback()
-	for i, id := range req.IDs {
-		// IDs come from the client: only reorder the user's own (visible) tasks.
-		if _, err := tx.Exec("UPDATE tasks SET sort_order = ? WHERE id = ? AND list_id "+visibleLists, (i+1)*10, id, userID(r)); err != nil {
-			writeError(w, r, http.StatusInternalServerError, "error.internal")
-			return
-		}
-	}
-	if err := tx.Commit(); err != nil {
+	if err := reorderTasks(s.db, userID(r), req.IDs); err != nil {
 		writeError(w, r, http.StatusInternalServerError, "error.internal")
 		return
 	}
 	s.changed(userID(r))
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// reorderTasks puts the tasks ids into the given order, using only the places
+// (sort_order values) they already occupy among their siblings: tasks that
+// weren't sent stay where they are. IDs uid can't see are ignored. In one
+// transaction, or the list could be left half-reordered on error.
+func reorderTasks(db *sql.DB, uid int64, ids []int64) error {
+	type row struct{ id, parent, old, order int64 }
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query("SELECT id, COALESCE(parent_id, 0), sort_order FROM tasks WHERE list_id "+visibleLists+" ORDER BY sort_order, id", uid)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	siblings := map[int64][]*row{} // by parent (0 = top level), in display order
+	byID := map[int64]*row{}
+	for rows.Next() {
+		t := &row{}
+		if err := rows.Scan(&t.id, &t.parent, &t.old); err != nil {
+			return err
+		}
+		t.order = t.old
+		siblings[t.parent] = append(siblings[t.parent], t)
+		byID[t.id] = t
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	sent := map[int64][]*row{} // by parent, in the requested order
+	isSent := map[int64]bool{}
+	for _, id := range ids {
+		if t := byID[id]; t != nil {
+			sent[t.parent] = append(sent[t.parent], t)
+			isSent[id] = true
+		}
+	}
+	for parent, want := range sent {
+		sibs := siblings[parent]
+		// Equal values (left behind by an older numbering) are no distinct
+		// places: spread the siblings out in their current order first. Values
+		// only grow, and only as far as needed — in a shared list, restarting
+		// at 10 would move these tasks ahead of other members' own ones.
+		tie := false
+		for i := 1; i < len(sibs) && !tie; i++ {
+			tie = sibs[i].order == sibs[i-1].order && (isSent[sibs[i].id] || isSent[sibs[i-1].id])
+		}
+		if tie {
+			for i := 1; i < len(sibs); i++ {
+				sibs[i].order = max(sibs[i].order, sibs[i-1].order+10)
+			}
+		}
+		var places []int64 // ascending, like sibs
+		for _, t := range sibs {
+			if isSent[t.id] {
+				places = append(places, t.order)
+			}
+		}
+		for i, t := range want {
+			t.order = places[i]
+		}
+	}
+	stmt, err := tx.Prepare("UPDATE tasks SET sort_order = ? WHERE id = ? AND list_id " + visibleLists)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for parent := range sent {
+		for _, t := range siblings[parent] {
+			if t.order == t.old {
+				continue
+			}
+			if _, err := stmt.Exec(t.order, t.id, uid); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *server) handleStats(w http.ResponseWriter, r *http.Request) {
@@ -1210,90 +1277,109 @@ func (s *server) handleCompleteTask(w http.ResponseWriter, r *http.Request) {
 	}
 	json.NewDecoder(r.Body).Decode(&req) // an empty body is fine
 
-	uid := userID(r)
-	today := s.nowFor(userID(r)).Format(dateFmt)
-	if t.Recurrence != "" && t.DueDate != nil {
-		alreadyMoved := req.ExpectedDueDate != "" && req.ExpectedDueDate != *t.DueDate
-		if !alreadyMoved {
-			next, err := nextOccurrence(*t.DueDate, t.Recurrence, today)
-			if err != nil {
-				writeError(w, r, http.StatusInternalServerError, "error.internal")
-				return
-			}
-			if next > maxDueDate {
-				writeError(w, r, http.StatusBadRequest, "error.date_invalid")
-				return
-			}
-			// The new due date has no reminder stamp, so it will fire again. The
-			// due_date in the WHERE clause catches concurrent requests (0 rows =
-			// already advanced).
-			res, err := s.db.Exec("UPDATE tasks SET due_date = ?, in_progress = 0 WHERE id = ? AND list_id "+visibleLists+" AND done = 0 AND due_date = ? AND recurrence = ?", next, t.ID, uid, *t.DueDate, t.Recurrence)
-			if err != nil {
-				writeError(w, r, http.StatusInternalServerError, "error.internal")
-				return
-			}
-			if n, _ := res.RowsAffected(); n == 1 {
-				if err := bumpStat(s.db, uid, today, 1); err != nil {
-					log.Printf("stats: %v", err)
-				}
-				// Checklist pattern: a new occurrence starts with fresh subtasks.
-				// Dated ones shift by the same offset as the parent task — with the
-				// old date they'd be immediately due again (ping) and overdue every
-				// day starting tomorrow (digest).
-				shift := fmt.Sprintf("%+d days", daysBetween(*t.DueDate, next))
-				if _, err := s.db.Exec("UPDATE tasks SET done = 0, completed_at = NULL, completed_by = NULL, "+
-					"due_date = CASE WHEN due_date IS NULL THEN NULL ELSE date(due_date, ?) END WHERE parent_id = ? AND list_id "+visibleLists, shift, t.ID, uid); err != nil {
-					log.Printf("recurrence: subtasks of %d: %v", t.ID, err)
-				}
-			}
-		}
-	} else {
-		// Same protection as snoozing (handleSnoozeTask): a notification with an
-		// old due date must not silently complete the task once its due date
-		// has moved on — nor, with an ID from before migrateTasksAutoincrement,
-		// a different task. Without expected_due_date (in-app use) no check
-		// applies, as before.
-		if req.ExpectedDueDate != "" {
-			cur := ""
-			if t.DueDate != nil {
-				cur = *t.DueDate
-			}
-			if cur != req.ExpectedDueDate {
-				writeError(w, r, http.StatusConflict, "error.task_changed")
-				return
-			}
-		}
-		completed := time.Now().UTC().Format(time.RFC3339)
-		// Check additionally placed in the WHERE clause: closes the gap between
-		// reading (above) and writing against a concurrent request — also one
-		// that just made the task recurring (those are never done = 1).
-		res, err := s.db.Exec("UPDATE tasks SET done = 1, completed_at = ?, completed_by = ?, in_progress = 0 WHERE id = ? AND list_id "+visibleLists+" AND done = 0 AND (? = '' OR due_date IS ?) "+
-			"AND (recurrence = '' OR due_date IS NULL)",
-			completed, uid, t.ID, uid, req.ExpectedDueDate, req.ExpectedDueDate)
-		if err != nil {
-			writeError(w, r, http.StatusInternalServerError, "error.internal")
-			return
-		}
-		n, _ := res.RowsAffected()
-		if n == 1 {
-			if err := bumpStat(s.db, uid, today, 1); err != nil {
-				log.Printf("stats: %v", err)
-			}
-		} else if req.ExpectedDueDate != "" {
-			writeError(w, r, http.StatusConflict, "error.task_changed")
-			return
-		}
-		// Completing the parent also completes its open subtasks (the client asks first)
-		if res2, err := s.db.Exec("UPDATE tasks SET done = 1, completed_at = ?, completed_by = ? WHERE parent_id = ? AND list_id "+visibleLists+" AND done = 0", completed, uid, t.ID, uid); err == nil {
-			if n2, _ := res2.RowsAffected(); n2 > 0 {
-				if err := bumpStat(s.db, uid, today, int(n2)); err != nil {
-					log.Printf("stats: %v", err)
-				}
-			}
-		}
+	err := s.completeTask(userID(r), t, req.ExpectedDueDate)
+	if errors.Is(err, errTaskChanged) {
+		writeError(w, r, http.StatusConflict, "error.task_changed")
+		return
+	}
+	if errors.Is(err, errDateRange) {
+		writeError(w, r, http.StatusBadRequest, "error.date_invalid")
+		return
+	}
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "error.internal")
+		return
 	}
 	s.changed(userID(r))
 	s.respondCurrent(w, r, t.ID, http.StatusOK)
+}
+
+// completeTask completes t (a recurring task moves on to its next occurrence)
+// along with its subtasks and the daily counter — together or not at all.
+// expected is the optional expected_due_date.
+func (s *server) completeTask(uid int64, t Task, expected string) error {
+	// Before the transaction: nowFor reads settings through s.db.
+	today := s.nowFor(uid).Format(dateFmt)
+	if t.Recurrence != "" && t.DueDate != nil {
+		if expected != "" && expected != *t.DueDate {
+			return nil // already advanced
+		}
+		next, err := nextOccurrence(*t.DueDate, t.Recurrence, today)
+		if err != nil {
+			return err
+		}
+		if next > maxDueDate {
+			return errDateRange
+		}
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		// The new due date has no reminder stamp, so it will fire again. The
+		// due_date in the WHERE clause catches concurrent requests (0 rows =
+		// already advanced).
+		res, err := tx.Exec("UPDATE tasks SET due_date = ?, in_progress = 0 WHERE id = ? AND list_id "+visibleLists+" AND done = 0 AND due_date = ? AND recurrence = ?", next, t.ID, uid, *t.DueDate, t.Recurrence)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return nil
+		}
+		if err := bumpStat(tx, uid, today, 1); err != nil {
+			return err
+		}
+		// Checklist pattern: a new occurrence starts with fresh subtasks.
+		// Dated ones shift by the same offset as the parent task — with the
+		// old date they'd be immediately due again (ping) and overdue every
+		// day starting tomorrow (digest).
+		shift := fmt.Sprintf("%+d days", daysBetween(*t.DueDate, next))
+		if _, err := tx.Exec("UPDATE tasks SET done = 0, completed_at = NULL, completed_by = NULL, "+
+			"due_date = CASE WHEN due_date IS NULL THEN NULL ELSE date(due_date, ?) END WHERE parent_id = ? AND list_id "+visibleLists, shift, t.ID, uid); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	// Same protection as snoozing (handleSnoozeTask): a notification with an
+	// old due date must not silently complete the task once its due date
+	// has moved on — nor, with an ID from before migrateTasksAutoincrement,
+	// a different task. Without expected_due_date (in-app use) no check
+	// applies, as before.
+	if expected != "" && (t.DueDate == nil || *t.DueDate != expected) {
+		return errTaskChanged
+	}
+	completed := time.Now().UTC().Format(time.RFC3339)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Check additionally placed in the WHERE clause: closes the gap between
+	// reading (above) and writing against a concurrent request — also one
+	// that just made the task recurring (those are never done = 1).
+	res, err := tx.Exec("UPDATE tasks SET done = 1, completed_at = ?, completed_by = ?, in_progress = 0 WHERE id = ? AND list_id "+visibleLists+" AND done = 0 AND (? = '' OR due_date IS ?) "+
+		"AND (recurrence = '' OR due_date IS NULL)",
+		completed, uid, t.ID, uid, expected, expected)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n != 1 && expected != "" {
+		return errTaskChanged
+	}
+	// Completing the parent also completes its open subtasks (the client asks
+	// first) — even if the parent itself was already done.
+	res, err = tx.Exec("UPDATE tasks SET done = 1, completed_at = ?, completed_by = ? WHERE parent_id = ? AND list_id "+visibleLists+" AND done = 0", completed, uid, t.ID, uid)
+	if err != nil {
+		return err
+	}
+	subs, _ := res.RowsAffected()
+	if n+subs > 0 {
+		if err := bumpStat(tx, uid, today, int(n+subs)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *server) handleUncompleteTask(w http.ResponseWriter, r *http.Request) {

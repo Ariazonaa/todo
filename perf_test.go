@@ -47,6 +47,7 @@ func TestLinksQueryPlans(t *testing.T) {
 	for name, q := range map[string]string{
 		"attachLinks":  attachLinksQuery,
 		"export":       exportLinksQuery,
+		"foreignLinks": foreignLinksQuery,
 		"unlinkAcross": unlinkAcrossQuery,
 		"visibleLinks": "SELECT " + visibleLinks,
 	} {

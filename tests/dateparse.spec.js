@@ -39,6 +39,17 @@ const cases = [
   ['en', 'Turn the heating on tomorrow', { title: 'Turn the heating on', date: '2026-09-25', time: null, rec: '' }],
   ['en', 'Put the kettle on at 6pm', { title: 'Put the kettle on', date: null, time: '18:00', rec: '' }],
   ['en', 'Tomorrow check what to look at', { title: 'check what to look at', date: '2026-09-25', time: null, rec: '' }],
+  // Recurrence plus an explicit date: the date counts, not "today"
+  ['de', 'Milch morgen täglich', { title: 'Milch', date: '2026-09-25', time: null, rec: 'daily' }],
+  ['de', 'Miete monatlich am 3.10.', { title: 'Miete', date: '2026-10-03', time: null, rec: 'monthly' }],
+  ['de', 'Müll wöchentlich freitag', { title: 'Müll', date: '2026-09-25', time: null, rec: 'weekly' }],
+  ['de', 'Blumen täglich', { title: 'Blumen', date: '2026-09-24', time: null, rec: 'daily' }],
+  ['de', 'Miete monatlich 8:00', { title: 'Miete', date: '2026-09-24', time: '08:00', rec: 'monthly' }],
+  ['de', 'Miete monatlich am 31.4.', { title: 'Miete am 31.4.', date: '2026-09-24', time: null, rec: 'monthly' }],
+  ['en', 'Water plants daily tomorrow', { title: 'Water plants', date: '2026-09-25', time: null, rec: 'daily' }],
+  ['en', 'Trash weekly on friday', { title: 'Trash', date: '2026-09-25', time: null, rec: 'weekly' }],
+  ['en', 'Rent monthly on 2026-10-03', { title: 'Rent', date: '2026-10-03', time: null, rec: 'monthly' }],
+  ['en', 'Rent monthly', { title: 'Rent', date: '2026-09-24', time: null, rec: 'monthly' }],
   // Priority: !1 high, !2 medium, !3 low — language-independent
   ['de', 'Steuer !1 morgen', { title: 'Steuer', date: '2026-09-25', time: null, rec: '', prio: 3 }],
   ['de', 'morgen !1 18:00 Steuer', { title: 'Steuer', date: '2026-09-25', time: '18:00', rec: '', prio: 3 }],
@@ -81,5 +92,24 @@ for (const [raw, want] of tagCases) {
   test(`#Liste: ${raw}`, async ({ page }) => {
     const got = await page.evaluate(([raw, lists]) => parseListTag(raw, lists), [raw, LISTS]);
     expect(got).toEqual(want);
+  });
+}
+
+// nowInZone: the wall clock of the account's timezone in the local fields.
+const zoneCases = [
+  ['Pacific/Kiritimati', '2026-09-24T10:30:00Z', '2026-09-25 0:30'],
+  ['Pacific/Pago_Pago', '2026-09-24T10:30:00Z', '2026-09-23 23:30'],
+  ['Europe/Berlin', '2026-12-31T23:05:00Z', '2027-01-01 0:05'],
+  // missing or unknown to the browser: the browser's clock (Berlin in the tests)
+  ['', '2026-09-24T10:30:00Z', '2026-09-24 12:30'],
+  ['Not/AZone', '2026-09-24T10:30:00Z', '2026-09-24 12:30'],
+];
+for (const [tz, iso, want] of zoneCases) {
+  test(`nowInZone: ${tz || '(leer)'} ${iso}`, async ({ page }) => {
+    const got = await page.evaluate(([tz, iso]) => {
+      const d = nowInZone(tz, new Date(iso));
+      return `${localDateStr(d)} ${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`;
+    }, [tz, iso]);
+    expect(got).toBe(want);
   });
 }

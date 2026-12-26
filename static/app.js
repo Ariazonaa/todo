@@ -18,6 +18,7 @@ const withPrio = (label, x) => (x.priority ? `${label}, ${t(PRIO_KEYS[x.priority
 
 let TODAY = localDateStr(new Date());
 let TOMORROW = addDays(TODAY, 1);
+let ACCOUNT_TZ = '';        // the account's timezone, from /api/tasks
 let TASKS = [];
 const inflight = new Set(); // task IDs with a request in flight (double-tap protection)
 let doneOpen = false;       // state of the Done section across re-renders
@@ -70,17 +71,23 @@ async function api(path, opts = {}) {
     const headers = { 'Content-Type': 'application/json', ...opts.headers, 'X-Lang': LANG };
     res = await fetch(path, { ...opts, headers, ...(ctl && { signal: ctl.signal }) });
   } catch (e) {
-    $('#offline').hidden = false;
+    setOffline(true);
     throw e;
   } finally {
     clearTimeout(timer);
   }
-  $('#offline').hidden = true;
+  setOffline(false);
   if (res.status === 401) {
     location.href = '/login';
     throw new Error('unauthorized');
   }
   return res;
+}
+
+function setOffline(on) {
+  const banner = $('#offline');
+  banner.hidden = !on;
+  announce('offline', on ? banner.textContent : '');
 }
 
 // failed shows the server's message as a toast on an error response.
@@ -426,6 +433,63 @@ for (const d of document.querySelectorAll('dialog')) {
   dialogObserver.observe(d, { attributes: true, attributeFilter: ['open'] });
 }
 
+// --- Screen reader announcements ---
+// The page and every dialog get their own hidden live region: a modal dialog
+// makes everything outside it inert, and a region that is only moved into the
+// dialog together with its text usually isn't read out. One line per kind of
+// message, so that one doesn't wipe out another.
+const topHost = () => [...document.querySelectorAll('dialog[open]')].pop() || document.body;
+for (const host of [document.body, ...document.querySelectorAll('dialog')]) {
+  const region = el('div', 'live');
+  region.setAttribute('aria-live', 'polite');
+  for (const kind of ['toast', 'offline', 'empty']) {
+    const line = el('div');
+    line.dataset.kind = kind;
+    region.append(line);
+  }
+  host.append(region);
+}
+const announced = {}; // kind -> current text; repeating it says nothing new
+function announce(kind, text) {
+  if ((announced[kind] || '') === text) return;
+  announced[kind] = text;
+  const host = topHost();
+  for (const line of document.querySelectorAll(`.live > [data-kind="${kind}"]`)) {
+    line.textContent = line.parentElement.parentElement === host ? text : '';
+  }
+}
+
+// --- Keyboard focus across re-renders ---
+// A redraw replaces the focused control, and the focus would fall back to the
+// start of the page. focusSpot remembers it (row + action), refocus finds its
+// replacement. Only for keyboard focus: after a click, nothing should light up.
+function focusSpot(root) {
+  const a = document.activeElement;
+  if (!root.contains(a) || !a.matches(':focus-visible')) return null;
+  return { act: a.dataset.act, id: a.closest('li')?.dataset.id };
+}
+function refocus(root, spot) {
+  if (!spot?.act) return;
+  [...root.querySelectorAll(`[data-act="${spot.act}"]`)]
+    .find((n) => n.tabIndex >= 0 && n.closest('li')?.dataset.id === spot.id)
+    ?.focus({ preventScroll: true });
+}
+
+// titleButton: a title that opens its task. Not a <button>: its text stays
+// selectable with the mouse. The click itself is handled by the caller.
+function titleButton(cls, text) {
+  const node = el('div', cls, text);
+  node.setAttribute('role', 'button');
+  node.tabIndex = 0;
+  node.dataset.act = 'edit';
+  return node;
+}
+document.addEventListener('keydown', (e) => {
+  if ((e.key !== 'Enter' && e.key !== ' ') || !e.target.matches?.('.title[role="button"]')) return;
+  e.preventDefault(); // Space would scroll the page
+  if (!e.repeat) e.target.click();
+});
+
 const canPopover = typeof HTMLElement.prototype.showPopover === 'function';
 
 // The toast lives in the topmost open dialog (see toast()). If that dialog
@@ -435,7 +499,7 @@ const canPopover = typeof HTMLElement.prototype.showPopover === 'function';
 function rehostToast() {
   const t = $('#toast');
   if (!canPopover || t.hidden) return;
-  const host = [...document.querySelectorAll('dialog[open]')].pop() || document.body;
+  const host = topHost();
   if (t.parentElement === host) return;
   if (t.matches(':popover-open')) t.hidePopover();
   host.append(t);
@@ -455,7 +519,7 @@ function toast(msg, action) {
     // inert: a regular toast would be invisible behind it ("title missing" in
     // the sheet) and its undo button unclickable. As a popover in the topmost
     // open dialog, it sits above and stays usable.
-    const host = [...document.querySelectorAll('dialog[open]')].pop() || document.body;
+    const host = topHost();
     if (t.matches(':popover-open')) t.hidePopover();
     if (t.parentElement !== host) host.append(t);
     t.hidden = false;
@@ -463,6 +527,7 @@ function toast(msg, action) {
   } else {
     t.hidden = false;
   }
+  announce('toast', action ? `${msg}, ${action.label}` : msg);
   clearTimeout(toast._timer);
   toast._timer = setTimeout(hideToast, action ? 6000 : 3500);
 }
@@ -470,6 +535,7 @@ function hideToast() {
   const t = $('#toast');
   if (canPopover && t.matches(':popover-open')) t.hidePopover();
   t.hidden = true;
+  announce('toast', '');
 }
 
 // --- Search ---
@@ -516,6 +582,8 @@ function attachDrag(handle, li) {
     if (dragActive) return; // a second finger doesn't start a second drag
     e.preventDefault();
     const ul = li.parentElement;
+    const order = () => [...ul.children].map((c) => Number(c.dataset.id)).filter(Boolean);
+    const startOrder = order().join();
     // Capture is nice-to-have (touch-action already suppresses touch scrolling);
     // the listeners are on document so the drag never "drops"
     try { handle.setPointerCapture(e.pointerId); } catch {}
@@ -594,10 +662,12 @@ function attachDrag(handle, li) {
       li.classList.remove('dragging');
       document.body.classList.remove('dragging-on');
       dragActive = false;
-      const ids = [...ul.children].map((c) => Number(c.dataset.id)).filter(Boolean);
-      try {
-        await api('/api/tasks/reorder', { method: 'PUT', body: JSON.stringify({ ids }) });
-      } catch {}
+      const ids = order();
+      if (ids.join() !== startOrder) { // just tapping the handle changes nothing
+        try {
+          await api('/api/tasks/reorder', { method: 'PUT', body: JSON.stringify({ ids }) });
+        } catch {}
+      }
       // The rows were reordered locally — always redraw, even if the server
       // responds unchanged (e.g. because it rejected the new order).
       lastRendered = '';
@@ -623,6 +693,7 @@ function taskRow(task, isSub, prio) {
   if (!task.done && !searchTerm) {
     const drag = el('button', 'rowbtn draghandle');
     drag.append(icon('handle'));
+    drag.dataset.act = 'move'; // no click action, only for focusSpot
     drag.setAttribute('aria-label', t('task.move', { title: task.title }));
     attachDrag(drag, li);
     row.append(drag);
@@ -634,7 +705,7 @@ function taskRow(task, isSub, prio) {
   check.dataset.act = 'check';
 
   const body = el('div', 'body');
-  body.append(el('div', 'title', task.title));
+  body.append(titleButton('title', task.title));
   // Note sits directly under the todo
   if (task.note) body.append(el('div', 'notepreview', task.note));
   // Images directly in the row, tapping opens the lightbox
@@ -879,24 +950,26 @@ function render() {
   ];
 
   const list = $('#list');
+  const spot = focusSpot(list);
   list.replaceChildren();
 
+  let emptyText = '';
   const emptyState = (name, text) => {
+    emptyText = text;
     const empty = el('div', 'empty');
     const big = el('div', 'big');
     big.append(icon(name, 'ic bigic'));
     empty.append(big, el('div', '', text));
     list.append(empty);
   };
-  if (searchTerm && allOpenTop.length === 0 && done.length === 0) {
-    emptyState('search', t('empty.search'));
-    return;
-  }
-  if (!searchTerm && !TASKS.some(inView)) {
+  if (searchTerm) {
+    if (allOpenTop.length === 0 && done.length === 0) emptyState('search', t('empty.search'));
+  } else if (!TASKS.some(inView)) {
     emptyState('inbox', t('empty.none'));
-    return;
+  } else if (allOpen === 0) {
+    emptyState('checkcircle', t('empty.all_done'));
   }
-  if (!searchTerm && allOpen === 0) emptyState('checkcircle', t('empty.all_done'));
+  announce('empty', emptyText);
 
   for (const g of groups) {
     if (!g.items.length) continue;
@@ -918,6 +991,7 @@ function render() {
     // a search that must not stick as "the user expanded it".
     det.addEventListener('toggle', () => { if (!searchTerm) doneOpen = det.open; });
     const sum = el('summary');
+    sum.dataset.act = 'done'; // no click action, only for focusSpot
     sum.append(icon('checkcircle'), document.createTextNode(` ${t('section.done', { n: done.length })}`));
     det.append(sum);
     const ul = el('ul');
@@ -925,6 +999,7 @@ function render() {
     det.append(ul);
     list.append(det);
   }
+  refocus(list, spot);
 }
 
 let lastRendered = ''; // the response that was actually rendered last
@@ -961,6 +1036,7 @@ async function fetchTasks() {
     }
     const data = JSON.parse(raw);
     TODAY = data.today;
+    ACCOUNT_TZ = data.tz;
     TOMORROW = addDays(TODAY, 1);
     TASKS = data.tasks;
     indexTasks();
@@ -1193,10 +1269,13 @@ function refreshEditLists() {
   const subs = subsOf(task.id);
   $('#sub-count').textContent = subs.length ? `${subs.filter((s) => s.done).length}/${subs.length}` : '';
   const ul = $('#sub-list');
+  const subSpot = focusSpot(ul);
   ul.replaceChildren();
   for (const s of subs) {
     const li = el('li', 'minirow' + (s.done ? ' done' : ''));
+    li.dataset.id = String(s.id);
     const check = el('button', 'check small' + prioClass(s));
+    check.dataset.act = 'check';
     check.append(icon('check'));
     check.setAttribute('aria-label', withPrio(s.done ? t('task.reopen', { title: s.title }) : t('task.complete', { title: s.title }), s));
     check.addEventListener('click', async () => {
@@ -1210,27 +1289,32 @@ function refreshEditLists() {
       }
       loadTasks();
     });
-    const title = el('div', 'title', s.title);
+    const title = titleButton('title', s.title);
     title.addEventListener('click', () => switchEdit(s.id));
     const del = el('button', 'rowbtn del');
     del.append(icon('xmark'));
     del.setAttribute('aria-label', t('task.delete', { title: s.title }));
+    del.dataset.act = 'del';
     del.addEventListener('click', () => deleteTask(s));
     li.append(check, title, del);
     ul.append(li);
   }
+  refocus(ul, subSpot);
   // Links
   const linkUl = $('#link-list');
+  const linkSpot = focusSpot(linkUl);
   linkUl.replaceChildren();
   for (const lid of task.links) {
     const other = byId(lid);
     if (!other) continue;
     const li = el('li', 'minirow');
-    const title = el('div', 'title' + (other.done ? ' struck' : ''), other.title);
+    li.dataset.id = String(lid);
+    const title = titleButton('title' + (other.done ? ' struck' : ''), other.title);
     title.addEventListener('click', () => switchEdit(other.id));
     const del = el('button', 'rowbtn del');
     del.append(icon('xmark'));
     del.setAttribute('aria-label', t('link.remove', { title: other.title }));
+    del.dataset.act = 'del';
     del.addEventListener('click', async () => {
       const res = await api(`/api/tasks/${task.id}/links/${lid}`, { method: 'DELETE' }).catch(() => null);
       if (res) await failed(res, t('link.remove_failed'));
@@ -1241,6 +1325,7 @@ function refreshEditLists() {
     li.append(mark, title, del);
     linkUl.append(li);
   }
+  refocus(linkUl, linkSpot);
   const sel = $('#link-select');
   const chosen = sel.value; // a background refresh (SSE) shouldn't discard the selection
   sel.replaceChildren();
@@ -1335,6 +1420,8 @@ async function switchEdit(id) {
   openEdit(id);
 }
 
+let editSpot = null; // the control in the list that opened the sheet
+
 function openEdit(id) {
   // Look it up first: a task deleted elsewhere must not become editId while
   // the form still shows the previous one (the next re-render would close
@@ -1346,7 +1433,10 @@ function openEdit(id) {
   fillParentSelect(t);
   editSnapshot = editBody();
   refreshEditLists();
-  if (!editDlg.open) editDlg.showModal();
+  if (!editDlg.open) {
+    editSpot = focusSpot($('#list'));
+    editDlg.showModal();
+  }
 }
 
 $('#edit-cancel').addEventListener('click', () => editDlg.close());
@@ -1358,7 +1448,13 @@ editDlg.addEventListener('cancel', async (e) => {
   e.preventDefault();
   if (await confirmDlg(t('edit.discard_confirm'), t('edit.discard'))) editDlg.close();
 });
-editDlg.addEventListener('close', () => { editId = null; });
+editDlg.addEventListener('close', () => {
+  editId = null;
+  // The browser returns the focus to the opener itself, but only if the list
+  // wasn't redrawn behind the sheet.
+  if (topHost() === document.body) refocus($('#list'), editSpot);
+  editSpot = null;
+});
 
 $('#edit-save').addEventListener('click', () => busy($('#edit-save'), async () => {
   const task = byId(editId);
@@ -1743,8 +1839,11 @@ $('#add-form').addEventListener('submit', async (e) => {
   const tag = parseListTag(title, LISTS.map((l) => ({ id: l.id, label: listLabel(l) })));
   const useTag = tag.listId !== null && tag.title !== '';
   const text = useTag ? tag.title : title;
+  // The clock in the account's timezone, in which the server judges due dates —
+  // computed fresh, since TODAY from the server can be stale across midnight
+  const now = nowInZone(ACCOUNT_TZ);
   // Recognize natural-language details in the text; explicitly set fields win
-  const parsed = parseNaturalDate(text, LANG);
+  const parsed = parseNaturalDate(text, LANG, now);
   const erkannt = parsed.title && (parsed.date || parsed.time || parsed.rec || parsed.prio);
   const body = { title: erkannt ? parsed.title : text };
   body.due_date = $('#new-date').value || (erkannt && parsed.date) || undefined;
@@ -1754,9 +1853,8 @@ $('#add-form').addEventListener('submit', async (e) => {
   // Without #Name: the currently open list, or in "All" the default list (server default)
   if (useTag) body.list_id = tag.listId;
   else if (currentList !== 'all') body.list_id = currentList;
-  // Time/recurrence without a date: default it to today for convenience —
-  // computed fresh, since TODAY from the server can be stale across midnight
-  if ((body.due_time || body.recurrence) && !body.due_date) body.due_date = localDateStr(new Date());
+  // Time/recurrence without a date: default it to today for convenience
+  if ((body.due_time || body.recurrence) && !body.due_date) body.due_date = localDateStr(now);
   submitting = true;
   try {
     const res = await api('/api/tasks', { method: 'POST', body: JSON.stringify(body) });

@@ -511,6 +511,154 @@ test('Zweiter Finger beendet das Ziehen nicht', async () => {
   await beruhigen();
 });
 
+// deletes the tasks a test created, so the next one finds the list as before
+async function aufgabenLoeschen(...titel) {
+  await page.evaluate(async (ts) => {
+    const { tasks } = await (await fetch('/api/tasks')).json();
+    for (const x of tasks) if (ts.includes(x.title)) await fetch(`/api/tasks/${x.id}`, { method: 'DELETE' });
+  }, titel);
+  for (const x of titel) await expect(page.locator('#list li.task', { hasText: x })).toHaveCount(0);
+  await beruhigen();
+}
+
+test('Tippen auf den Ziehgriff speichert keine Reihenfolge', async () => {
+  await aufgabeAnlegen('Griff-Eins');
+  await aufgabeAnlegen('Griff-Zwei');
+  let gesendet = 0;
+  const zaehlen = (r) => { if (r.url().endsWith('/api/tasks/reorder')) gesendet++; };
+  page.on('request', zaehlen);
+  try {
+    const griff = page.locator('#list li.task', { hasText: 'Griff-Eins' }).locator('.draghandle');
+    const geladen = page.waitForResponse((r) => r.url().endsWith('/api/tasks'));
+    await griff.click();
+    await geladen; // still redraws
+    await beruhigen();
+    expect(gesendet).toBe(0);
+    await expect(page.locator('body')).not.toHaveClass(/dragging-on/);
+
+    // A real move still goes out
+    await griff.hover();
+    await page.mouse.down();
+    const ziel = await page.locator('#list li.task', { hasText: 'Griff-Zwei' }).boundingBox();
+    await page.mouse.move(ziel.x + 20, ziel.y + ziel.height - 2, { steps: 4 });
+    await page.mouse.up();
+    await expect.poll(() => gesendet).toBe(1);
+    await beruhigen();
+  } finally {
+    page.off('request', zaehlen);
+  }
+  await aufgabenLoeschen('Griff-Eins', 'Griff-Zwei');
+});
+
+test('Tastatur: Aufgabe und Unteraufgabe öffnen, Fokus bleibt nach dem Neuzeichnen', async () => {
+  await aufgabeAnlegen('Tasten-Eltern');
+  await page.evaluate(async () => {
+    const p = TASKS.find((x) => x.title === 'Tasten-Eltern');
+    await fetch('/api/tasks', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: 'Tasten-Kind', parent_id: p.id }) });
+  });
+  await expect(page.locator('#list li.subtask', { hasText: 'Tasten-Kind' })).toBeVisible();
+  await beruhigen();
+  const titel = page.locator('#list').getByRole('button', { name: 'Tasten-Eltern', exact: true });
+
+  // Tab from the check button lands on the title; Enter opens, Esc returns to it
+  await page.locator('#list li.task', { hasText: 'Tasten-Eltern' }).locator('.check').first().focus();
+  await page.keyboard.press('Tab');
+  await expect(titel).toBeFocused();
+  await expect(titel).not.toHaveCSS('box-shadow', 'none');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#edit')).toBeVisible();
+  await expect(page.locator('#edit-title')).toHaveValue('Tasten-Eltern');
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#edit')).toBeHidden();
+  await expect(titel).toBeFocused();
+
+  // Space too, and the page must not scroll. The list is redrawn behind the
+  // open sheet: the focus still comes back to the same task.
+  await page.keyboard.press('Space');
+  await expect(page.locator('#edit')).toBeVisible();
+  await page.evaluate(() => { lastRendered = ''; return loadTasks(); });
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#edit')).toBeHidden();
+  await expect(titel).toBeFocused();
+
+  // A redraw (any server event) keeps the focused control
+  await page.evaluate(() => { document.activeElement.dataset.alt = '1'; lastRendered = ''; return loadTasks(); });
+  await expect(titel).not.toHaveAttribute('data-alt', '1');
+  await expect(titel).toBeFocused();
+
+  // Subtask in the sheet
+  await page.keyboard.press('Enter');
+  const kind = page.locator('#sub-list').getByRole('button', { name: 'Tasten-Kind', exact: true });
+  await kind.focus();
+  await page.evaluate(() => { document.activeElement.dataset.alt = '1'; lastRendered = ''; return loadTasks(); });
+  await expect(kind).not.toHaveAttribute('data-alt', '1');
+  await expect(kind).toBeFocused();
+  await page.keyboard.press('Space');
+  await expect(page.locator('#edit-title')).toHaveValue('Tasten-Kind');
+  await page.click('#edit-cancel');
+  await expect(page.locator('#edit')).toBeHidden();
+  await aufgabenLoeschen('Tasten-Eltern');
+});
+
+test('Felder in Karten zeigen ihren Fokus', async () => {
+  await aufgabeAnlegen('Fokus-Probe');
+  await page.locator('#list li.task', { hasText: 'Fokus-Probe' }).locator('.body').click();
+  for (const feld of ['#edit-title', '#edit-note', '#edit-date', '#edit-list', '#new-sub', '#link-select']) {
+    await page.locator(feld).focus();
+    await expect(page.locator(feld), feld).toHaveCSS('box-shadow', /rgb\(10, 132, 255\).*inset/);
+  }
+  await page.click('#edit-cancel');
+  await aufgabenLoeschen('Fokus-Probe');
+});
+
+// The list is replaced as a whole on every change — as a live region it was
+// read out in full each time. Only short messages are announced, from a region
+// in the topmost dialog (everything outside a modal dialog is inert).
+test('Screenreader: Meldungen statt der ganzen Liste', async () => {
+  await expect(page.locator('#list')).not.toHaveAttribute('aria-live');
+  const ansage = (host) => page.locator(`${host} > .live[aria-live="polite"]`);
+
+  await page.click('#toggle-search');
+  await page.fill('#search', 'gibtesnicht');
+  await expect(ansage('body')).toHaveText('Nichts gefunden.');
+  await page.click('#toggle-search');
+  await expect(ansage('body')).toHaveText('');
+
+  await page.route('**/api/tasks', (r) => r.abort());
+  try {
+    await page.evaluate(() => loadTasks());
+    await expect(ansage('body')).toContainText('Offline');
+    // Staying offline doesn't touch the region again
+    const mal = await page.evaluate(async () => {
+      let n = 0;
+      const o = new MutationObserver(() => n++);
+      o.observe(document.querySelector('body > .live'), { subtree: true, childList: true, characterData: true });
+      await loadTasks();
+      await Promise.resolve();
+      o.disconnect();
+      return n;
+    });
+    expect(mal).toBe(0);
+  } finally {
+    await page.unroute('**/api/tasks');
+  }
+  await page.evaluate(() => loadTasks());
+  await expect(ansage('body')).toHaveText('');
+
+  await aufgabeAnlegen('Ansage-Probe');
+  await page.locator('#list li.task', { hasText: 'Ansage-Probe' }).locator('.body').click();
+  await page.fill('#edit-title', '');
+  await page.click('#edit-save');
+  await expect(ansage('#edit')).toHaveText('Titel fehlt');
+  await expect(ansage('body')).toHaveText('');
+  // Gone with the toast, so the same message is announced again next time
+  await expect(ansage('#edit')).toHaveText('', { timeout: 6000 });
+  await page.fill('#edit-title', 'Ansage-Probe');
+  await page.click('#edit-cancel');
+  await expect(page.locator('#edit')).toBeHidden();
+  await aufgabenLoeschen('Ansage-Probe');
+});
+
 // Web push: headless Chromium can't reach a push service. An init script
 // fakes the permission and subscription (with a real P-256 key that the
 // server validates). This checks that the app subscribes and unsubscribes
@@ -682,6 +830,43 @@ test('Priorität per Schnelleingabe und im Sheet', async () => {
   await page.click('#edit-save');
   await beruhigen();
   await expect(kreis).toHaveClass(/prio-1/);
+});
+
+// The account's timezone decides what "today" is, not the browser's clock.
+// Of these two zones (UTC+14 and UTC-11), at least one always has a different
+// date than the browser in Berlin.
+test('Schnelleingabe rechnet in der Zeitzone des Kontos', async () => {
+  const tagIn = (tz) => new Intl.DateTimeFormat('sv-SE', { timeZone: tz }).format(new Date());
+  const zone = ['Pacific/Kiritimati', 'Pacific/Pago_Pago'].find((tz) => tagIn(tz) !== tagIn('Europe/Berlin'));
+  const setzeZone = (tz) => page.evaluate(async (tz) => {
+    const alt = await (await api('/api/settings')).json();
+    const res = await api('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ tz, digest_time: alt.digest_time, archive_days: alt.archive_days }),
+    });
+    if (!res.ok) throw new Error(`settings: ${res.status}`);
+    await loadTasks();
+    return alt.tz;
+  }, tz);
+  const aufgaben = () => page.evaluate(async () => (await api('/api/tasks')).json());
+
+  const vorher = await setzeZone(zone);
+  try {
+    await aufgabeAnlegen('Zonentest eins 23:59', 'Zonentest eins');
+    await aufgabeAnlegen('Zonentest zwei täglich', 'Zonentest zwei');
+    await aufgabeAnlegen('Zonentest drei morgen', 'Zonentest drei');
+    const { today, tasks } = await aufgaben();
+    const faellig = (titel) => tasks.find((x) => x.title === titel).due_date;
+    expect(faellig('Zonentest eins')).toBe(today);
+    expect(faellig('Zonentest zwei')).toBe(today);
+    expect(faellig('Zonentest drei')).toBe(await page.evaluate((d) => addDays(d, 1), today));
+  } finally {
+    for (const x of (await aufgaben()).tasks.filter((x) => x.title.startsWith('Zonentest'))) {
+      await page.evaluate((id) => api(`/api/tasks/${id}`, { method: 'DELETE' }), x.id);
+    }
+    await setzeZone(vorher);
+    await beruhigen();
+  }
 });
 
 // The sheet only saves what it changed: a note written elsewhere in the

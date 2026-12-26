@@ -12,6 +12,26 @@ a Docker image `ghcr.io/ariazonaa/todo:X.Y.Z` (plus `:X.Y` and `:X`).
   GO-2026-7052 in the HTTP code of the standard library (two of them allowed
   excessive CPU usage).
 
+### Fixed
+
+- **Quick add understands a date next to a repeat.** "Water plants daily
+  tomorrow" started today and kept "tomorrow" in the title; now it starts
+  tomorrow.
+- **Quick add uses the account's timezone** for "today" and "tomorrow", like
+  the rest of the app — not the clock of the device, which may be elsewhere.
+- **Sorting inside one list no longer scrambles "All".** Moved tasks only swap
+  places with each other, and just tapping the handle changes nothing. An
+  order that is already mixed up has to be sorted once more.
+- **Checking off a task with subtasks is all or nothing.** If saving the
+  subtasks failed, the app still reported success and left them open.
+- **Importing a backup keeps links to tasks in lists others share with you.**
+  Importing the same old backup a second time still drops them.
+- **Keyboard and screen readers:** tasks open with Enter or Space, fields in
+  the sheets show a focus ring, the focus survives a refresh of the list, and
+  only messages are announced instead of the whole list after every change.
+- **nginx example:** image uploads and backup imports may stall for up to 5
+  minutes instead of 1. Update your own configuration to match.
+
 ## 1.2.2 — 2026-11-18
 
 ### Security

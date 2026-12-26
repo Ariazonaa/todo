@@ -79,6 +79,43 @@ type exportData struct {
 // attachLinks (n×n PK seeks otherwise).
 const exportLinksQuery = "SELECT a, b FROM links WHERE a IN (SELECT id FROM tasks WHERE list_id " + ownedLists + ") AND +b IN (SELECT id FROM tasks WHERE list_id " + ownedLists + ")"
 
+// foreignLinksQuery: links between an own task (first column) and a task the
+// person sees in somebody else's list, with what identifies the own task.
+// Unary plus as in attachLinks (n×n PK seeks otherwise).
+const (
+	foreignLinksQuery = "SELECT l.own, l.other, t.created_at, t.title FROM (" +
+		"SELECT a AS own, b AS other FROM links WHERE a IN (" + foreignLinksOwn + ") AND +b IN (" + foreignLinksOther + ") UNION ALL " +
+		"SELECT b, a FROM links WHERE b IN (" + foreignLinksOwn + ") AND +a IN (" + foreignLinksOther + ")" +
+		") l JOIN tasks t ON t.id = l.own ORDER BY l.own, l.other"
+	foreignLinksOwn   = "SELECT id FROM tasks WHERE list_id " + ownedLists
+	foreignLinksOther = visibleTaskIDs + " AND list_id NOT " + ownedLists
+)
+
+// foreignLink: a link from an own task to one in a list shared with the person.
+type foreignLink struct {
+	own, other       int64
+	createdAt, title string // of the own task, as stored
+}
+
+// foreignLinks reads them all before returning: with one DB connection no
+// cursor may stay open while the import's transaction goes on.
+func foreignLinks(tx *sql.Tx, uid int64) ([]foreignLink, error) {
+	rows, err := tx.Query(foreignLinksQuery, uid, uid, uid, uid, uid, uid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []foreignLink
+	for rows.Next() {
+		var l foreignLink
+		if err := rows.Scan(&l.own, &l.other, &l.createdAt, &l.title); err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
 // exportSlots: one backup per person at a time, two overall — each holds
 // the person's tasks in memory until they're written out, then one image
 // at a time.
@@ -358,6 +395,10 @@ func (s *server) handleImport(w http.ResponseWriter, r *http.Request) {
 	}
 	ids := map[int64]bool{}
 	byID := map[int64]exportTask{}
+	// created_at as the backup has it (before the repair below), and how many
+	// of its tasks share it: tells whether a backup ID means the live task.
+	stamps := map[int64]string{}
+	stampCount := map[string]int{}
 	importedAt := time.Now().UTC().Format(time.RFC3339)
 	for i := range data.Tasks {
 		t := &data.Tasks[i]
@@ -426,6 +467,8 @@ func (s *server) handleImport(w http.ResponseWriter, r *http.Request) {
 		// Timestamps are compared as RFC 3339 strings (auto-archive, "done"
 		// order): a broken one would archive a task at once ("0") or never
 		// ("z"). Repaired rather than rejected — they're not worth losing a backup over.
+		stamps[t.ID] = t.CreatedAt
+		stampCount[t.CreatedAt]++
 		t.CreatedAt = normStamp(t.CreatedAt, importedAt)
 		if t.CompletedAt != nil {
 			c := normStamp(*t.CompletedAt, importedAt)
@@ -476,6 +519,13 @@ func (s *server) handleImport(w http.ResponseWriter, r *http.Request) {
 	// Replaces only the own data and assigns new IDs: IDs are instance-wide,
 	// the ones from the backup would collide with other users'.
 	restore := func() error {
+		// Not in the backup, so the import would lose them. Links of other
+		// members to the own shared lists aren't among these: the sharing ends
+		// here, and nobody could see or remove them afterwards.
+		carry, err := foreignLinks(tx, uid)
+		if err != nil {
+			return err
+		}
 		own := "SELECT id FROM tasks WHERE list_id " + ownedLists
 		for _, q := range []struct {
 			sql  string
@@ -594,6 +644,28 @@ func (s *server) handleImport(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 		}
+		for _, l := range carry {
+			// Only if the backup's task is the live one: from another instance
+			// the same ID is an unrelated task. The title may have been edited
+			// since, so it only decides where created_at can't: several tasks
+			// from the same second, or a broken value.
+			stamp, ok := stamps[l.own]
+			if !ok || stamp != l.createdAt {
+				continue
+			}
+			if (stampCount[stamp] > 1 || normStamp(stamp, "") == "") && byID[l.own].Title != l.title {
+				continue
+			}
+			// The other end only gets back what it had; the own one may have
+			// more links in the backup than before. All of them are visible to
+			// the importer, so a plain count matches visibleLinks.
+			id := taskMap[l.own]
+			a, b := normalizePair(id, l.other)
+			if _, err := tx.Exec("INSERT OR IGNORE INTO links (a, b) SELECT ?, ? WHERE (SELECT COUNT(*) FROM links WHERE a = ? OR b = ?) < ?",
+				a, b, id, id, maxLinksPerTask); err != nil {
+				return err
+			}
+		}
 		for d, n := range data.Stats {
 			if _, err := time.Parse(dateFmt, d); err != nil || n < 0 || n > maxImportStatDay {
 				continue // broken day counter: better to skip it than to distort the stats
@@ -610,7 +682,7 @@ func (s *server) handleImport(w http.ResponseWriter, r *http.Request) {
 		// backup: a new ID never collides with a URL the browser still associates
 		// with a different image. The window function only looks at seq/task_id:
 		// with the image data included, SQLite would sort all images in memory.
-		_, err := tx.Exec(`INSERT INTO attachments (task_id, mime, created_at, data)
+		_, err = tx.Exec(`INSERT INTO attachments (task_id, mime, created_at, data)
 			SELECT m.new, i.mime, i.created_at, i.data FROM import_attachments i
 			JOIN import_task_map m ON m.old = i.task_id
 			WHERE i.seq IN (
