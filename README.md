@@ -1,5 +1,8 @@
 # todo
 
+[![CI](https://github.com/Ariazonaa/todo/actions/workflows/ci.yml/badge.svg)](https://github.com/Ariazonaa/todo/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Ariazonaa/todo)](https://github.com/Ariazonaa/todo/releases/latest)
+
 A deliberately minimal, self-hosted todo app for one person or a small
 household/team. Sign-in is **passkey-only**. Reminders arrive via Discord
 webhook and/or Web Push. The frontend is an installable PWA in an iOS style,
@@ -11,6 +14,28 @@ The UI speaks English and German (automatic by browser language, selectable in
 the settings).
 
 ![todo on the desktop: pinned, overdue, today and upcoming tasks](docs/screenshots/desktop.png)
+
+## Installation
+
+You need Docker with Compose and a domain with HTTPS. Passkeys do not work without HTTPS.
+
+```sh
+mkdir todo && cd todo
+curl -O https://raw.githubusercontent.com/Ariazonaa/todo/main/docker-compose.yml
+mkdir -p data && sudo chown 10001 data
+docker compose up -d
+```
+
+1. Put it behind a [reverse proxy with HTTPS](#reverse-proxy-and-passkeys). There is an nginx and a Caddy example.
+2. Get the **setup code**. The server writes it to its log and to a file in the data directory:
+
+   ```sh
+   docker compose logs todo | grep -i setup    # or: cat data/setup-code.txt
+   ```
+
+3. Open the app in the browser, enter the code and create your passkey. The code disappears once the first passkey exists.
+
+On the phone, add the page to the home screen to use it like an app.
 
 ## Why minimal
 
@@ -67,29 +92,11 @@ reminded — and tries to do them well.
 - Works offline as an app shell; the tasks themselves need a connection (the
   API is never cached, on purpose)
 
-## Running it
-
-```sh
-mkdir todo && cd todo
-curl -O https://raw.githubusercontent.com/ariazonaa/todo/main/docker-compose.yml
-mkdir -p data && sudo chown 10001 data
-docker compose up -d
-```
-
-Then put it behind a reverse proxy with HTTPS (see below), open it in the
-browser and follow the setup. It asks for a **setup code**, which the server
-writes to its log and to a file in the data directory; it disappears once the
-first passkey exists:
-
-```sh
-docker compose logs todo | grep -i setup    # or: cat data/setup-code.txt
-```
+## Updating
 
 The server builds nothing: Compose pulls `ghcr.io/ariazonaa/todo:latest`, the
 image CI built and scanned. A new `latest` only appears when a commit lands on
 `main`.
-
-**Update:**
 
 ```sh
 sqlite3 data/todo.db ".backup data/todo-before-update.db"   # migrations run on start

@@ -4,7 +4,7 @@ All notable changes to this project. Versions follow
 [Semantic Versioning](https://semver.org/); every release is also published as
 a Docker image `ghcr.io/ariazonaa/todo:X.Y.Z` (plus `:X.Y` and `:X`).
 
-## Unreleased
+## 1.2.3 — 2026-12-27
 
 ### Security
 
